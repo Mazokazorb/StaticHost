@@ -1,6 +1,6 @@
 package com.homestatic.server.model
 
-import android.net.Uri
+import java.util.UUID
 
 enum class PortMode {
     AUTOMATIC,
@@ -14,8 +14,28 @@ enum class ServerStatus {
     ERROR
 }
 
+data class SavedServerConfig(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val folderUriString: String,
+    val folderName: String,
+    val portMode: PortMode = PortMode.AUTOMATIC,
+    val manualPort: String = "8080"
+)
+
+data class ServerRuntimeInfo(
+    val serverId: String,
+    val status: ServerStatus = ServerStatus.STOPPED,
+    val activePort: Int? = null,
+    val errorMessage: String? = null,
+    val activeConnections: Int = 0
+)
+
 data class RequestLogEntry(
     val id: Long,
+    val serverId: String,
+    val serverName: String,
+    val port: Int,
     val timestamp: String,
     val method: String,
     val path: String,
@@ -28,34 +48,35 @@ data class RequestLogEntry(
 data class ServerStats(
     val totalRequests: Long = 0L,
     val totalBytesServed: Long = 0L,
-    val errorCount: Long = 0L,
-    val activeConnections: Int = 0,
-    val startedAtMillis: Long? = null
+    val errorCount: Long = 0L
 )
 
-data class ServerConfig(
-    val folderUri: Uri? = null,
-    val folderName: String = "",
-    val portMode: PortMode = PortMode.AUTOMATIC,
-    val manualPort: String = "8080",
+data class GlobalServerOptions(
     val allowDirectoryListing: Boolean = true,
     val enableCors: Boolean = true,
     val keepWifiAwake: Boolean = true
 )
 
 data class ServerUiState(
-    val config: ServerConfig = ServerConfig(),
-    val status: ServerStatus = ServerStatus.STOPPED,
-    val activePort: Int? = null,
+    val servers: List<SavedServerConfig> = emptyList(),
+    val runtimes: Map<String, ServerRuntimeInfo> = emptyMap(),
     val localIp: String = "0.0.0.0",
-    val errorMessage: String? = null,
+    val options: GlobalServerOptions = GlobalServerOptions(),
     val stats: ServerStats = ServerStats(),
     val logs: List<RequestLogEntry> = emptyList()
 ) {
-    val serverUrl: String?
-        get() = if (status == ServerStatus.RUNNING && activePort != null) {
-            "http://$localIp:$activePort"
+    val activeServerCount: Int
+        get() = runtimes.values.count { it.status == ServerStatus.RUNNING }
+
+    val totalActiveConnections: Int
+        get() = runtimes.values.sumOf { it.activeConnections }
+
+    fun urlFor(serverId: String): String? {
+        val rt = runtimes[serverId] ?: return null
+        return if (rt.status == ServerStatus.RUNNING && rt.activePort != null) {
+            "http://$localIp:${rt.activePort}"
         } else {
             null
         }
+    }
 }

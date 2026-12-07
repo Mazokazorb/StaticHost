@@ -15,6 +15,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.homestatic.server.MainActivity
 import com.homestatic.server.model.RequestLogEntry
+import com.homestatic.server.model.ServerRuntimeInfo
 import com.homestatic.server.model.ServerStats
 import com.homestatic.server.model.ServerStatus
 import com.homestatic.server.server.LocalHttpServer
@@ -23,12 +24,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 
 data class ServiceRuntimeState(
-    val status: ServerStatus = ServerStatus.STOPPED,
-    val boundPort: Int? = null,
+    val runtimes: Map<String, ServerRuntimeInfo> = emptyMap(),
     val localIp: String = "0.0.0.0",
-    val errorMessage: String? = null,
     val stats: ServerStats = ServerStats(),
     val logs: List<RequestLogEntry> = emptyList()
 )
@@ -36,8 +36,12 @@ data class ServiceRuntimeState(
 class StaticServerService : Service() {
 
     companion object {
-        const val ACTION_START = "com.homestatic.server.ACTION_START"
-        const val ACTION_STOP = "com.homestatic.server.ACTION_STOP"
+        const val ACTION_START_SERVER = "com.homestatic.server.ACTION_START_SERVER"
+        const val ACTION_STOP_SERVER = "com.homestatic.server.ACTION_STOP_SERVER"
+        const val ACTION_STOP_ALL = "com.homestatic.server.ACTION_STOP_ALL"
+
+        const val EXTRA_SERVER_ID = "extra_server_id"
+        const val EXTRA_SERVER_NAME = "extra_server_name"
         const val EXTRA_FOLDER_URI = "extra_folder_uri"
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_ALLOW_LISTING = "extra_allow_listing"
@@ -46,7 +50,7 @@ class StaticServerService : Service() {
 
         private const val CHANNEL_ID = "static_server_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_LOGS = 150
+        private const val MAX_LOGS = 200
 
         private val _runtimeState = MutableStateFlow(ServiceRuntimeState())
         val runtimeState: StateFlow<ServiceRuntimeState> = _runtimeState.asStateFlow()
@@ -56,7 +60,7 @@ class StaticServerService : Service() {
         }
     }
 
-    private var httpServer: LocalHttpServer? = null
+    private val servers = ConcurrentHashMap<String, LocalHttpServer>()
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -69,49 +73,57 @@ class StaticServerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
-                stopServer()
+            ACTION_STOP_ALL -> {
+                stopAllServers()
                 stopSelf()
             }
-            ACTION_START -> {
-                val uriStr = intent.getStringExtra(EXTRA_FOLDER_URI)
+            ACTION_STOP_SERVER -> {
+                val serverId = intent.getStringExtra(EXTRA_SERVER_ID)
+                if (!serverId.isNullOrBlank()) {
+                    stopSingleServer(serverId)
+                }
+                if (servers.isEmpty()) {
+                    stopForegroundService()
+                } else {
+                    updateForegroundNotification()
+                }
+            }
+            ACTION_START_SERVER -> {
+                val serverId = intent.getStringExtra(EXTRA_SERVER_ID) ?: return START_NOT_STICKY
+                val serverName = intent.getStringExtra(EXTRA_SERVER_NAME) ?: "Servidor"
+                val uriStr = intent.getStringExtra(EXTRA_FOLDER_URI) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_PORT, 0)
                 val allowListing = intent.getBooleanExtra(EXTRA_ALLOW_LISTING, true)
                 val enableCors = intent.getBooleanExtra(EXTRA_ENABLE_CORS, true)
                 val keepAwake = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, true)
 
-                if (uriStr.isNullOrBlank()) {
-                    _runtimeState.update {
-                        it.copy(
-                            status = ServerStatus.ERROR,
-                            errorMessage = "Nenhuma pasta selecionada."
-                        )
-                    }
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-
-                startServer(Uri.parse(uriStr), port, allowListing, enableCors, keepAwake)
+                startSingleServer(
+                    serverId = serverId,
+                    serverName = serverName,
+                    folderUri = Uri.parse(uriStr),
+                    requestedPort = port,
+                    allowListing = allowListing,
+                    enableCors = enableCors,
+                    keepAwake = keepAwake
+                )
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startServer(
+    private fun startSingleServer(
+        serverId: String,
+        serverName: String,
         folderUri: Uri,
         requestedPort: Int,
         allowListing: Boolean,
         enableCors: Boolean,
         keepAwake: Boolean
     ) {
-        stopServer()
+        stopSingleServer(serverId)
 
-        _runtimeState.update {
-            it.copy(
-                status = ServerStatus.STARTING,
-                errorMessage = null,
-                stats = ServerStats(startedAtMillis = System.currentTimeMillis())
-            )
+        updateRuntime(serverId) {
+            ServerRuntimeInfo(serverId = serverId, status = ServerStatus.STARTING)
         }
 
         if (keepAwake) {
@@ -119,8 +131,10 @@ class StaticServerService : Service() {
         }
 
         try {
-            val server = LocalHttpServer(
+            val httpServer = LocalHttpServer(
                 context = applicationContext,
+                serverId = serverId,
+                serverName = serverName,
                 rootUri = folderUri,
                 requestedPort = requestedPort,
                 allowDirectoryListing = allowListing,
@@ -140,70 +154,119 @@ class StaticServerService : Service() {
                     }
                 },
                 onActiveConnectionsChanged = { count ->
-                    _runtimeState.update { current ->
-                        current.copy(stats = current.stats.copy(activeConnections = count))
+                    updateRuntime(serverId) { info ->
+                        info.copy(activeConnections = count)
                     }
                 }
             )
-            val boundPort = server.start()
+
+            val boundPort = httpServer.start()
             val ip = NetworkUtils.getLocalIpAddress()
-            httpServer = server
+            servers[serverId] = httpServer
 
-            val notification = buildNotification("Ativo em http://$ip:$boundPort")
-            startForeground(NOTIFICATION_ID, notification)
-
-            _runtimeState.update {
-                it.copy(
+            _runtimeState.update { current ->
+                val map = current.runtimes.toMutableMap()
+                map[serverId] = ServerRuntimeInfo(
+                    serverId = serverId,
                     status = ServerStatus.RUNNING,
-                    boundPort = boundPort,
-                    localIp = ip,
-                    errorMessage = null
+                    activePort = boundPort,
+                    errorMessage = null,
+                    activeConnections = 0
                 )
+                current.copy(runtimes = map, localIp = ip)
             }
+
+            updateForegroundNotification()
         } catch (e: Exception) {
-            releaseLocks()
-            _runtimeState.update {
-                it.copy(
+            updateRuntime(serverId) {
+                ServerRuntimeInfo(
+                    serverId = serverId,
                     status = ServerStatus.ERROR,
-                    boundPort = null,
-                    errorMessage = e.localizedMessage ?: "Falha ao iniciar servidor na porta escolhida."
+                    activePort = null,
+                    errorMessage = e.localizedMessage ?: "Falha ao iniciar na porta escolhida."
                 )
             }
-            stopSelf()
+            if (servers.isEmpty()) {
+                releaseLocks()
+                stopForegroundService()
+            }
         }
     }
 
-    private fun stopServer() {
-        httpServer?.stop()
-        httpServer = null
+    private fun stopSingleServer(serverId: String) {
+        servers.remove(serverId)?.stop()
+        updateRuntime(serverId) {
+            ServerRuntimeInfo(serverId = serverId, status = ServerStatus.STOPPED)
+        }
+        if (servers.isEmpty()) {
+            releaseLocks()
+        }
+    }
+
+    private fun stopAllServers() {
+        val ids = servers.keys.toList()
+        ids.forEach { id ->
+            servers.remove(id)?.stop()
+        }
         releaseLocks()
+        stopForegroundService()
+        _runtimeState.update { current ->
+            current.copy(
+                runtimes = current.runtimes.mapValues { (id, _) ->
+                    ServerRuntimeInfo(serverId = id, status = ServerStatus.STOPPED)
+                }
+            )
+        }
+    }
+
+    private fun updateRuntime(serverId: String, transform: (ServerRuntimeInfo) -> ServerRuntimeInfo) {
+        _runtimeState.update { current ->
+            val map = current.runtimes.toMutableMap()
+            val prev = map[serverId] ?: ServerRuntimeInfo(serverId = serverId)
+            map[serverId] = transform(prev)
+            current.copy(runtimes = map)
+        }
+    }
+
+    private fun updateForegroundNotification() {
+        val count = servers.size
+        if (count == 0) return
+        val ip = _runtimeState.value.localIp
+        val text = if (count == 1) {
+            val port = servers.values.firstOrNull()?.boundPort ?: 0
+            "1 servidor ativo em http://$ip:$port"
+        } else {
+            "$count servidores ativos na rede ($ip)"
+        }
+        startForeground(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    private fun stopForegroundService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
-        _runtimeState.update {
-            it.copy(
-                status = ServerStatus.STOPPED,
-                boundPort = null,
-                stats = it.stats.copy(activeConnections = 0, startedAtMillis = null)
-            )
-        }
+        stopSelf()
     }
 
     private fun acquireLocks() {
         try {
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StaticHost:WifiLock").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (wifiLock == null) {
+                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StaticHost:WifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
-            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StaticHost:WakeLock").apply {
-                setReferenceCounted(false)
-                acquire(12 * 60 * 60 * 1000L)
+            if (wakeLock == null) {
+                val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StaticHost:WakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire(12 * 60 * 60 * 1000L)
+                }
             }
         } catch (_: Exception) {
         }
@@ -222,10 +285,10 @@ class StaticServerService : Service() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Servidor Estático",
+            "Servidores Estáticos",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Mantém o servidor local ativo em segundo plano"
+            description = "Mantém os servidores locais ativos em segundo plano"
             setShowBadge(false)
         }
         val manager = getSystemService(NotificationManager::class.java)
@@ -243,7 +306,7 @@ class StaticServerService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, StaticServerService::class.java).apply { action = ACTION_STOP },
+            Intent(this, StaticServerService::class.java).apply { action = ACTION_STOP_ALL },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -253,12 +316,12 @@ class StaticServerService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Parar", stopIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Parar todos", stopIntent)
             .build()
     }
 
     override fun onDestroy() {
-        stopServer()
+        stopAllServers()
         super.onDestroy()
     }
 }

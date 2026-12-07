@@ -2,6 +2,7 @@ package com.homestatic.server.ui.screens
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,10 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +34,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,7 +61,7 @@ fun DiagnosticsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by remember { mutableIntStateOf(0) }
-    val isRunning = state.status == ServerStatus.RUNNING || state.status == ServerStatus.STARTING
+    val anyActive = state.activeServerCount > 0
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -89,7 +93,7 @@ fun DiagnosticsSheet(
                 1 -> LogsTab(state.logs, onClearLogs)
                 2 -> OptionsTab(
                     state = state,
-                    locked = isRunning,
+                    locked = anyActive,
                     onAllowListingChange = onAllowListingChange,
                     onEnableCorsChange = onEnableCorsChange,
                     onKeepAwakeChange = onKeepAwakeChange
@@ -101,26 +105,47 @@ fun DiagnosticsSheet(
 
 @Composable
 private fun SummaryTab(state: ServerUiState) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        InfoRow("Status", state.status.name)
+    val activeServers = state.servers.filter { state.runtimes[it.id]?.status == ServerStatus.RUNNING }
+    var selectedQrId by remember(activeServers) { mutableStateOf(activeServers.firstOrNull()?.id) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        InfoRow("Servidores ativos", "${state.activeServerCount} de ${state.servers.size}")
         InfoRow("IP Local", state.localIp)
-        InfoRow("Porta ativa", state.activePort?.toString() ?: "—")
-        InfoRow("Conexões ativas", state.stats.activeConnections.toString())
+        InfoRow("Conexões ativas", state.totalActiveConnections.toString())
         InfoRow("Requisições totais", state.stats.totalRequests.toString())
         InfoRow("Erros (4xx/5xx)", state.stats.errorCount.toString())
         InfoRow("Tráfego enviado", formatBytes(state.stats.totalBytesServed))
 
-        state.serverUrl?.let { url ->
-            val qrBitmap = remember(url) { QrCodeGenerator.generate(url, 360) }
-            if (qrBitmap != null) {
-                Spacer(Modifier.height(6.dp))
+        if (activeServers.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            if (activeServers.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    activeServers.forEach { s ->
+                        FilterChip(
+                            selected = selectedQrId == s.id,
+                            onClick = { selectedQrId = s.id },
+                            label = { Text(s.name) }
+                        )
+                    }
+                }
+            }
+
+            val qrUrl = selectedQrId?.let { state.urlFor(it) }
+            val qrBitmap = remember(qrUrl) { qrUrl?.let { QrCodeGenerator.generate(it, 360) } }
+            if (qrBitmap != null && qrUrl != null) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "Escaneie para abrir em outro dispositivo",
+                        text = qrUrl,
                         style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
@@ -132,7 +157,7 @@ private fun SummaryTab(state: ServerUiState) {
                         Image(
                             bitmap = qrBitmap.asImageBitmap(),
                             contentDescription = "QR Code do servidor",
-                            modifier = Modifier.size(160.dp)
+                            modifier = Modifier.size(150.dp)
                         )
                     }
                 }
@@ -207,7 +232,7 @@ private fun LogsTab(logs: List<RequestLogEntry>, onClearLogs: () -> Unit) {
                             }
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = "${entry.timestamp} • ${entry.clientIp} • ${formatBytes(entry.bytesSent)} • ${entry.durationMs}ms",
+                                text = "${entry.serverName} (:${entry.port}) • ${entry.timestamp} • ${entry.clientIp} • ${formatBytes(entry.bytesSent)} • ${entry.durationMs}ms",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -230,7 +255,7 @@ private fun OptionsTab(
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (locked) {
             Text(
-                text = "Desative o servidor para alterar estas opções.",
+                text = "Desative os servidores para alterar estas opções.",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.error
             )
@@ -238,7 +263,7 @@ private fun OptionsTab(
         OptionSwitchRow(
             title = "Listar arquivos da pasta",
             subtitle = "Exibe índice HTML quando não houver index.html",
-            checked = state.config.allowDirectoryListing,
+            checked = state.options.allowDirectoryListing,
             enabled = !locked,
             onCheckedChange = onAllowListingChange
         )
@@ -246,15 +271,15 @@ private fun OptionsTab(
         OptionSwitchRow(
             title = "Cabeçalhos CORS (*)",
             subtitle = "Permite acesso via fetch/XHR de outras origens na rede",
-            checked = state.config.enableCors,
+            checked = state.options.enableCors,
             enabled = !locked,
             onCheckedChange = onEnableCorsChange
         )
         HorizontalDivider()
         OptionSwitchRow(
             title = "Manter Wi-Fi ativo",
-            subtitle = "Evita hibernação da rede enquanto o servidor estiver ligado",
-            checked = state.config.keepWifiAwake,
+            subtitle = "Evita hibernação da rede enquanto houver servidor ligado",
+            checked = state.options.keepWifiAwake,
             enabled = !locked,
             onCheckedChange = onKeepAwakeChange
         )

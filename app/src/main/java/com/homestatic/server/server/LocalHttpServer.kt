@@ -27,6 +27,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class LocalHttpServer(
     private val context: Context,
+    private val serverId: String,
+    private val serverName: String,
     private val rootUri: Uri,
     private val requestedPort: Int,
     private val allowDirectoryListing: Boolean,
@@ -34,15 +36,18 @@ class LocalHttpServer(
     private val onRequestLogged: (RequestLogEntry) -> Unit,
     private val onActiveConnectionsChanged: (Int) -> Unit
 ) {
+    companion object {
+        private val logIdGen = AtomicLong(1L)
+    }
+
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
-    private val logIdGen = AtomicLong(1L)
     private val activeConnections = AtomicInteger(0)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
-    val boundPort: Int?
-        get() = serverSocket?.localPort
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: 0
 
     fun start(): Int {
         val socket = ServerSocket().apply {
@@ -175,6 +180,9 @@ class LocalHttpServer(
             onRequestLogged(
                 RequestLogEntry(
                     id = logIdGen.getAndIncrement(),
+                    serverId = serverId,
+                    serverName = serverName,
+                    port = boundPort,
                     timestamp = timeFormat.format(Date()),
                     method = method,
                     path = rawPath,

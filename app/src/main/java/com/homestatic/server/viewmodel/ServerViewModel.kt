@@ -8,8 +8,9 @@ import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.homestatic.server.model.GlobalServerOptions
 import com.homestatic.server.model.PortMode
-import com.homestatic.server.model.ServerConfig
+import com.homestatic.server.model.SavedServerConfig
 import com.homestatic.server.model.ServerStatus
 import com.homestatic.server.model.ServerUiState
 import com.homestatic.server.service.StaticServerService
@@ -20,136 +21,210 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
 
 class ServerViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val prefs = application.getSharedPreferences("statichost_prefs", Context.MODE_PRIVATE)
+    private val prefs = application.getSharedPreferences("statichost_prefs_v2", Context.MODE_PRIVATE)
 
-    private val _config = MutableStateFlow(loadSavedConfig())
+    private val _servers = MutableStateFlow(loadServers())
+    private val _options = MutableStateFlow(loadOptions())
 
     val uiState: StateFlow<ServerUiState> = combine(
-        _config,
+        _servers,
+        _options,
         StaticServerService.runtimeState
-    ) { config, runtime ->
-        val ip = if (runtime.status == ServerStatus.RUNNING) {
+    ) { servers, options, runtime ->
+        val ip = if (runtime.runtimes.values.any { it.status == ServerStatus.RUNNING }) {
             runtime.localIp
         } else {
             NetworkUtils.getLocalIpAddress()
         }
         ServerUiState(
-            config = config,
-            status = runtime.status,
-            activePort = runtime.boundPort,
+            servers = servers,
+            runtimes = runtime.runtimes,
             localIp = ip,
-            errorMessage = runtime.errorMessage,
+            options = options,
             stats = runtime.stats,
             logs = runtime.logs
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = ServerUiState(config = _config.value, localIp = NetworkUtils.getLocalIpAddress())
+        initialValue = ServerUiState(
+            servers = _servers.value,
+            options = _options.value,
+            localIp = NetworkUtils.getLocalIpAddress()
+        )
     )
 
-    private fun loadSavedConfig(): ServerConfig {
-        val uriStr = prefs.getString("folder_uri", null)
-        val folderUri = uriStr?.let { Uri.parse(it) }
-        val folderName = prefs.getString("folder_name", "") ?: ""
-        val portModeName = prefs.getString("port_mode", PortMode.AUTOMATIC.name) ?: PortMode.AUTOMATIC.name
-        val portMode = runCatching { PortMode.valueOf(portModeName) }.getOrDefault(PortMode.AUTOMATIC)
-        val manualPort = prefs.getString("manual_port", "8080") ?: "8080"
-        val allowListing = prefs.getBoolean("allow_listing", true)
-        val enableCors = prefs.getBoolean("enable_cors", true)
-        val keepAwake = prefs.getBoolean("keep_awake", true)
+    private fun loadServers(): List<SavedServerConfig> {
+        val raw = prefs.getString("saved_servers", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val mode = runCatching {
+                        PortMode.valueOf(obj.optString("portMode", PortMode.AUTOMATIC.name))
+                    }.getOrDefault(PortMode.AUTOMATIC)
+                    add(
+                        SavedServerConfig(
+                            id = obj.getString("id"),
+                            name = obj.getString("name"),
+                            folderUriString = obj.getString("folderUriString"),
+                            folderName = obj.getString("folderName"),
+                            portMode = mode,
+                            manualPort = obj.optString("manualPort", "8080")
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
-        return ServerConfig(
-            folderUri = folderUri,
-            folderName = folderName,
-            portMode = portMode,
-            manualPort = manualPort,
-            allowDirectoryListing = allowListing,
-            enableCors = enableCors,
-            keepWifiAwake = keepAwake
+    private fun saveServers(list: List<SavedServerConfig>) {
+        val arr = JSONArray()
+        list.forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("folderUriString", s.folderUriString)
+                    put("folderName", s.folderName)
+                    put("portMode", s.portMode.name)
+                    put("manualPort", s.manualPort)
+                }
+            )
+        }
+        prefs.edit().putString("saved_servers", arr.toString()).apply()
+    }
+
+    private fun loadOptions(): GlobalServerOptions {
+        return GlobalServerOptions(
+            allowDirectoryListing = prefs.getBoolean("allow_listing", true),
+            enableCors = prefs.getBoolean("enable_cors", true),
+            keepWifiAwake = prefs.getBoolean("keep_awake", true)
         )
     }
 
-    private fun saveConfig(config: ServerConfig) {
+    private fun saveOptions(options: GlobalServerOptions) {
         prefs.edit()
-            .putString("folder_uri", config.folderUri?.toString())
-            .putString("folder_name", config.folderName)
-            .putString("port_mode", config.portMode.name)
-            .putString("manual_port", config.manualPort)
-            .putBoolean("allow_listing", config.allowDirectoryListing)
-            .putBoolean("enable_cors", config.enableCors)
-            .putBoolean("keep_awake", config.keepWifiAwake)
+            .putBoolean("allow_listing", options.allowDirectoryListing)
+            .putBoolean("enable_cors", options.enableCors)
+            .putBoolean("keep_awake", options.keepWifiAwake)
             .apply()
     }
 
-    fun onFolderSelected(uri: Uri) {
+    fun resolveFolderName(uri: Uri): String {
         val ctx = getApplication<Application>()
         try {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            ctx.contentResolver.takePersistableUriPermission(uri, flags)
+            ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Exception) {
         }
-        val name = DocumentFile.fromTreeUri(ctx, uri)?.name ?: uri.lastPathSegment ?: "Pasta selecionada"
-        _config.update { current ->
-            current.copy(folderUri = uri, folderName = name).also(::saveConfig)
+        return DocumentFile.fromTreeUri(ctx, uri)?.name ?: uri.lastPathSegment ?: "Pasta"
+    }
+
+    fun addOrUpdateServer(
+        existingId: String?,
+        name: String,
+        folderUri: Uri,
+        folderName: String,
+        portMode: PortMode,
+        manualPort: String
+    ) {
+        val cleanName = name.trim().ifEmpty { folderName }
+        _servers.update { current ->
+            val updated = if (existingId == null) {
+                current + SavedServerConfig(
+                    name = cleanName,
+                    folderUriString = folderUri.toString(),
+                    folderName = folderName,
+                    portMode = portMode,
+                    manualPort = manualPort
+                )
+            } else {
+                current.map { item ->
+                    if (item.id == existingId) {
+                        item.copy(
+                            name = cleanName,
+                            folderUriString = folderUri.toString(),
+                            folderName = folderName,
+                            portMode = portMode,
+                            manualPort = manualPort
+                        )
+                    } else {
+                        item
+                    }
+                }
+            }
+            updated.also(::saveServers)
         }
     }
 
-    fun onPortModeChanged(mode: PortMode) {
-        _config.update { it.copy(portMode = mode).also(::saveConfig) }
+    fun deleteServer(serverId: String) {
+        val status = uiState.value.runtimes[serverId]?.status
+        if (status == ServerStatus.RUNNING || status == ServerStatus.STARTING) {
+            stopServer(serverId)
+        }
+        _servers.update { current ->
+            current.filterNot { it.id == serverId }.also(::saveServers)
+        }
     }
 
-    fun onManualPortChanged(portText: String) {
-        val digits = portText.filter { it.isDigit() }.take(5)
-        _config.update { it.copy(manualPort = digits).also(::saveConfig) }
-    }
-
-    fun onAllowListingChanged(enabled: Boolean) {
-        _config.update { it.copy(allowDirectoryListing = enabled).also(::saveConfig) }
-    }
-
-    fun onEnableCorsChanged(enabled: Boolean) {
-        _config.update { it.copy(enableCors = enabled).also(::saveConfig) }
-    }
-
-    fun onKeepAwakeChanged(enabled: Boolean) {
-        _config.update { it.copy(keepWifiAwake = enabled).also(::saveConfig) }
-    }
-
-    fun toggleServer() {
-        val currentStatus = uiState.value.status
-        val ctx = getApplication<Application>()
-
-        if (currentStatus == ServerStatus.RUNNING || currentStatus == ServerStatus.STARTING) {
-            val stopIntent = Intent(ctx, StaticServerService::class.java).apply {
-                action = StaticServerService.ACTION_STOP
-            }
-            ctx.startService(stopIntent)
+    fun toggleServer(serverId: String) {
+        val status = uiState.value.runtimes[serverId]?.status
+        if (status == ServerStatus.RUNNING || status == ServerStatus.STARTING) {
+            stopServer(serverId)
             return
         }
 
-        val cfg = _config.value
-        val uri = cfg.folderUri ?: return
-        val port = if (cfg.portMode == PortMode.AUTOMATIC) {
+        val server = _servers.value.firstOrNull { it.id == serverId } ?: return
+        val port = if (server.portMode == PortMode.AUTOMATIC) {
             0
         } else {
-            val parsed = cfg.manualPort.toIntOrNull()
+            val parsed = server.manualPort.toIntOrNull()
             if (parsed == null || parsed !in 1024..65535) return
             parsed
         }
 
-        val startIntent = Intent(ctx, StaticServerService::class.java).apply {
-            action = StaticServerService.ACTION_START
-            putExtra(StaticServerService.EXTRA_FOLDER_URI, uri.toString())
+        val ctx = getApplication<Application>()
+        val opts = _options.value
+        val intent = Intent(ctx, StaticServerService::class.java).apply {
+            action = StaticServerService.ACTION_START_SERVER
+            putExtra(StaticServerService.EXTRA_SERVER_ID, server.id)
+            putExtra(StaticServerService.EXTRA_SERVER_NAME, server.name)
+            putExtra(StaticServerService.EXTRA_FOLDER_URI, server.folderUriString)
             putExtra(StaticServerService.EXTRA_PORT, port)
-            putExtra(StaticServerService.EXTRA_ALLOW_LISTING, cfg.allowDirectoryListing)
-            putExtra(StaticServerService.EXTRA_ENABLE_CORS, cfg.enableCors)
-            putExtra(StaticServerService.EXTRA_KEEP_AWAKE, cfg.keepWifiAwake)
+            putExtra(StaticServerService.EXTRA_ALLOW_LISTING, opts.allowDirectoryListing)
+            putExtra(StaticServerService.EXTRA_ENABLE_CORS, opts.enableCors)
+            putExtra(StaticServerService.EXTRA_KEEP_AWAKE, opts.keepWifiAwake)
         }
-        ContextCompat.startForegroundService(ctx, startIntent)
+        ContextCompat.startForegroundService(ctx, intent)
+    }
+
+    private fun stopServer(serverId: String) {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, StaticServerService::class.java).apply {
+            action = StaticServerService.ACTION_STOP_SERVER
+            putExtra(StaticServerService.EXTRA_SERVER_ID, serverId)
+        }
+        ctx.startService(intent)
+    }
+
+    fun onAllowListingChanged(enabled: Boolean) {
+        _options.update { it.copy(allowDirectoryListing = enabled).also(::saveOptions) }
+    }
+
+    fun onEnableCorsChanged(enabled: Boolean) {
+        _options.update { it.copy(enableCors = enabled).also(::saveOptions) }
+    }
+
+    fun onKeepAwakeChanged(enabled: Boolean) {
+        _options.update { it.copy(keepWifiAwake = enabled).also(::saveOptions) }
     }
 
     fun clearLogs() {
