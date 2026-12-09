@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
                         showDialog = true
                     },
                     onDeleteServer = vm::deleteServer,
+                    onBuildProject = vm::buildProject,
                     onToggleServer = { serverId ->
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             val granted = ContextCompat.checkSelfPermission(

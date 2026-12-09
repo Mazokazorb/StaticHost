@@ -38,6 +38,7 @@ class LocalHttpServer(
 ) {
     companion object {
         private val logIdGen = AtomicLong(1L)
+        private val BUILD_OUTPUT_CANDIDATES = listOf("dist", "build", "out", "public")
     }
 
     private var serverSocket: ServerSocket? = null
@@ -82,6 +83,26 @@ class LocalHttpServer(
         scope = null
         activeConnections.set(0)
         onActiveConnectionsChanged(0)
+    }
+
+    private fun resolveServeRoot(): DocumentFile? {
+        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return null
+        val hasRootIndex = root.findFile("index.html")?.isFile == true ||
+            root.findFile("index.htm")?.isFile == true
+        if (hasRootIndex) return root
+
+        val isNodeProject = root.findFile("package.json")?.isFile == true
+        if (isNodeProject) {
+            for (dirName in BUILD_OUTPUT_CANDIDATES) {
+                val candidate = root.findFile(dirName)
+                if (candidate != null && candidate.isDirectory) {
+                    val hasIndex = candidate.findFile("index.html")?.isFile == true ||
+                        candidate.findFile("index.htm")?.isFile == true
+                    if (hasIndex) return candidate
+                }
+            }
+        }
+        return root
     }
 
     private fun handleClient(socket: Socket) {
@@ -196,7 +217,7 @@ class LocalHttpServer(
     }
 
     private fun resolveDocument(decodedPath: String): DocumentFile? {
-        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return null
+        val root = resolveServeRoot() ?: return null
         val segments = decodedPath
             .split("/")
             .filter { it.isNotEmpty() && it != "." }

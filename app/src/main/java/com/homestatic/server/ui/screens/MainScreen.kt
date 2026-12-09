@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -37,6 +38,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -54,6 +56,7 @@ import com.homestatic.server.model.SavedServerConfig
 import com.homestatic.server.model.ServerRuntimeInfo
 import com.homestatic.server.model.ServerStatus
 import com.homestatic.server.model.ServerUiState
+import com.homestatic.server.util.BuildTriggerResult
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,6 +66,7 @@ fun MainScreen(
     onAddServer: () -> Unit,
     onEditServer: (SavedServerConfig) -> Unit,
     onDeleteServer: (String) -> Unit,
+    onBuildProject: (String) -> BuildTriggerResult,
     onToggleServer: (String) -> Unit,
     onOpenDiagnostics: () -> Unit
 ) {
@@ -136,7 +140,7 @@ fun MainScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Adicione uma pasta e escolha a porta para deixar pronta e ligar quando quiser.",
+                        text = "Adicione uma pasta (ou projeto Node/Web) e escolha a porta para deixar pronta e ligar quando quiser.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -167,6 +171,14 @@ fun MainScreen(
                         runtime = runtime,
                         activeUrl = activeUrl,
                         onToggle = { onToggleServer(server.id) },
+                        onBuild = {
+                            val res = onBuildProject(server.id)
+                            if (res is BuildTriggerResult.Error) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(res.message)
+                                }
+                            }
+                        },
                         onEdit = { onEditServer(server) },
                         onDelete = { onDeleteServer(server.id) },
                         onCopyUrl = { url ->
@@ -188,6 +200,7 @@ private fun ServerCard(
     runtime: ServerRuntimeInfo,
     activeUrl: String?,
     onToggle: () -> Unit,
+    onBuild: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onCopyUrl: (String) -> Unit
@@ -290,28 +303,45 @@ private fun ServerCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = onEdit,
-                    enabled = !isBusy,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Edit,
-                        contentDescription = "Editar",
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (server.isNodeProject) {
+                    TextButton(onClick = onBuild) {
+                        Icon(
+                            imageVector = Icons.Outlined.Build,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Compilar (npm)")
+                    }
+                } else {
+                    Spacer(Modifier.width(1.dp))
                 }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
-                        contentDescription = "Remover",
-                        modifier = Modifier.size(18.dp)
-                    )
+
+                Row {
+                    IconButton(
+                        onClick = onEdit,
+                        enabled = !isBusy,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = "Editar",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Remover",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }

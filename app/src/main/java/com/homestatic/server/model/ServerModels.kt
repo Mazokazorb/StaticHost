@@ -20,7 +20,8 @@ data class SavedServerConfig(
     val folderUriString: String,
     val folderName: String,
     val portMode: PortMode = PortMode.AUTOMATIC,
-    val manualPort: String = "8080"
+    val manualPort: String = "8080",
+    val isNodeProject: Boolean = false
 )
 
 data class ServerRuntimeInfo(

@@ -14,7 +14,9 @@ import com.homestatic.server.model.SavedServerConfig
 import com.homestatic.server.model.ServerStatus
 import com.homestatic.server.model.ServerUiState
 import com.homestatic.server.service.StaticServerService
+import com.homestatic.server.util.BuildTriggerResult
 import com.homestatic.server.util.NetworkUtils
+import com.homestatic.server.util.TermuxBuildRunner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -76,7 +78,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                             folderUriString = obj.getString("folderUriString"),
                             folderName = obj.getString("folderName"),
                             portMode = mode,
-                            manualPort = obj.optString("manualPort", "8080")
+                            manualPort = obj.optString("manualPort", "8080"),
+                            isNodeProject = obj.optBoolean("isNodeProject", false)
                         )
                     )
                 }
@@ -97,6 +100,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     put("folderName", s.folderName)
                     put("portMode", s.portMode.name)
                     put("manualPort", s.manualPort)
+                    put("isNodeProject", s.isNodeProject)
                 }
             )
         }
@@ -136,6 +140,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         portMode: PortMode,
         manualPort: String
     ) {
+        val ctx = getApplication<Application>()
+        val isNode = TermuxBuildRunner.hasPackageJson(ctx, folderUri)
         val cleanName = name.trim().ifEmpty { folderName }
         _servers.update { current ->
             val updated = if (existingId == null) {
@@ -144,7 +150,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     folderUriString = folderUri.toString(),
                     folderName = folderName,
                     portMode = portMode,
-                    manualPort = manualPort
+                    manualPort = manualPort,
+                    isNodeProject = isNode
                 )
             } else {
                 current.map { item ->
@@ -154,7 +161,8 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                             folderUriString = folderUri.toString(),
                             folderName = folderName,
                             portMode = portMode,
-                            manualPort = manualPort
+                            manualPort = manualPort,
+                            isNodeProject = isNode
                         )
                     } else {
                         item
@@ -173,6 +181,15 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
         _servers.update { current ->
             current.filterNot { it.id == serverId }.also(::saveServers)
         }
+    }
+
+    fun buildProject(serverId: String): BuildTriggerResult {
+        val server = _servers.value.firstOrNull { it.id == serverId }
+            ?: return BuildTriggerResult.Error("Servidor não encontrado.")
+        return TermuxBuildRunner.launchNpmBuild(
+            getApplication(),
+            Uri.parse(server.folderUriString)
+        )
     }
 
     fun toggleServer(serverId: String) {
